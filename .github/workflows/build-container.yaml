@@ -91,7 +91,7 @@ jobs:
 
       - name: Buildah Build
         id: build-image
-        uses: redhat-actions/buildah-build@v3.1.0
+        uses: redhat-actions/buildah-build@v3.2.0
         with:
           containerfiles: Containerfile
           tags: ${{ steps.meta.outputs.tags }}
