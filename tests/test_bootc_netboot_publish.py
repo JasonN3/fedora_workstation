@@ -1,18 +1,19 @@
+import importlib.util
+from importlib.machinery import SourceFileLoader
 import tempfile
-import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
     / "rootfs.gaming/usr/libexec/bootc-netboot-publish"
 )
-PUBLISHER = types.ModuleType("bootc_netboot_publish")
-exec(
-    compile(SCRIPT.read_text(encoding="utf-8"), str(SCRIPT), "exec"),
-    PUBLISHER.__dict__,
-)
+LOADER = SourceFileLoader("bootc_netboot_publish", str(SCRIPT))
+SPEC = importlib.util.spec_from_loader("bootc_netboot_publish", LOADER)
+PUBLISHER = importlib.util.module_from_spec(SPEC)
+LOADER.exec_module(PUBLISHER)
 
 
 class PublisherTests(unittest.TestCase):
@@ -62,19 +63,94 @@ class PublisherTests(unittest.TestCase):
         }
         published = {"stateroot": "fedora", "checksum": "a" * 64, "serial": "0"}
         selected = {"stateroot": "fedora", "checksum": "b" * 64, "serial": "1"}
+        entry = {
+            "linux": "/vmlinuz",
+            "efi": None,
+            "initrd": ["/initramfs.img"],
+            "options": "root=UUID=old",
+        }
+        entry_digest = PUBLISHER.bls_entry_digest(entry)
+        changed_entry_digest = PUBLISHER.bls_entry_digest(
+            dict(entry, options="root=UUID=new")
+        )
 
         with tempfile.TemporaryDirectory() as temp_dir:
             state_path = Path(temp_dir) / "published.json"
             self.assertFalse(
-                PUBLISHER.publication_matches(config, published, state_path)
+                PUBLISHER.publication_matches(
+                    config, published, entry_digest, state_path
+                )
             )
-            PUBLISHER.record_publication(config, published, state_path)
+            PUBLISHER.record_publication(
+                config, published, entry_digest, state_path
+            )
             self.assertTrue(
-                PUBLISHER.publication_matches(config, published, state_path)
+                PUBLISHER.publication_matches(
+                    config, published, entry_digest, state_path
+                )
             )
             self.assertFalse(
-                PUBLISHER.publication_matches(config, selected, state_path)
+                PUBLISHER.publication_matches(
+                    config, published, changed_entry_digest, state_path
+                )
             )
+            self.assertFalse(
+                PUBLISHER.publication_matches(
+                    config, selected, entry_digest, state_path
+                )
+            )
+
+    def test_initial_publication_invalidates_old_marker_before_attempt(self):
+        config = {
+            "rgw_endpoint": "https://rgw",
+            "rgw_bucket": "gaming",
+            "rgw_prefix": "",
+            "rgw_public_base": "https://rgw/gaming",
+            "rgw_region": "us-east-1",
+            "vault_client_cert": "/unused/client.crt",
+            "vault_client_key": "/unused/client.key",
+        }
+        prior = {"stateroot": "fedora", "checksum": "a" * 64, "serial": "0"}
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            state_path = root / "published.json"
+            PUBLISHER.record_publication(config, prior, "previous-entry", state_path)
+            client_cert = root / "client.crt"
+            client_key = root / "client.key"
+            client_cert.touch()
+            client_key.touch()
+            invalidate = PUBLISHER.invalidate_publication
+
+            with (
+                patch.object(PUBLISHER, "read_config", return_value=config),
+                patch.object(
+                    PUBLISHER,
+                    "invalidate_publication",
+                    side_effect=lambda: invalidate(state_path),
+                ),
+                patch.object(PUBLISHER, "load_initial_entry", return_value=(None, {})),
+                patch.object(
+                    PUBLISHER,
+                    "publish_entry",
+                    side_effect=RuntimeError("publication failed"),
+                ),
+                patch(
+                    "sys.argv",
+                    [
+                        "bootc-netboot-publish",
+                        "--initial",
+                        "--client-cert",
+                        str(client_cert),
+                        "--client-key",
+                        str(client_key),
+                    ],
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "publication failed"):
+                    PUBLISHER.main()
+
+            self.assertFalse(state_path.exists())
 
 
 if __name__ == "__main__":

@@ -201,9 +201,19 @@ def load_selected_entry(bls_dir, deployment, sysroot=Path("/")):
     return matches[0]
 
 
-def publication_record(config, deployment):
+def bls_entry_digest(entry):
+    fields = {
+        key: entry.get(key)
+        for key in ("linux", "efi", "initrd", "options")
+    }
+    encoded = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def publication_record(config, deployment, entry_digest):
     return {
         "deployment": deployment,
+        "entry_digest": entry_digest,
         "target": {
             "endpoint": config["rgw_endpoint"],
             "bucket": config["rgw_bucket"],
@@ -214,7 +224,7 @@ def publication_record(config, deployment):
     }
 
 
-def publication_matches(config, deployment, state_path=PUBLISHED_STATE_PATH):
+def publication_matches(config, deployment, entry_digest, state_path=PUBLISHED_STATE_PATH):
     try:
         with state_path.open(encoding="utf-8") as stream:
             recorded = json.load(stream)
@@ -222,16 +232,27 @@ def publication_matches(config, deployment, state_path=PUBLISHED_STATE_PATH):
         return False
     except json.JSONDecodeError as error:
         raise RuntimeError(f"Invalid publication state file: {state_path}") from error
-    return recorded == publication_record(config, deployment)
+    return recorded == publication_record(config, deployment, entry_digest)
 
 
-def record_publication(config, deployment, state_path=PUBLISHED_STATE_PATH):
+def invalidate_publication(state_path=PUBLISHED_STATE_PATH):
+    try:
+        state_path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def record_publication(config, deployment, entry_digest, state_path=PUBLISHED_STATE_PATH):
     state_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     fd, temporary_path = tempfile.mkstemp(prefix="published-", dir=state_path.parent)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(publication_record(config, deployment), stream, sort_keys=True)
+            json.dump(
+                publication_record(config, deployment, entry_digest),
+                stream,
+                sort_keys=True,
+            )
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -276,7 +297,15 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def publish_entry(config, entry, boot_dir, cert_path, key_path, deployment=None):
+def publish_entry(
+    config,
+    entry,
+    boot_dir,
+    cert_path,
+    key_path,
+    deployment=None,
+    entry_digest=None,
+):
     linux_value = entry.get("linux") or entry.get("efi")
     options = entry.get("options")
     initrd_values = entry.get("initrd", [])
@@ -352,7 +381,9 @@ def publish_entry(config, entry, boot_dir, cert_path, key_path, deployment=None)
     except (BotoCoreError, ClientError) as error:
         raise RuntimeError("Failed to publish the active iPXE configuration") from error
     if deployment is not None:
-        record_publication(config, deployment)
+        if entry_digest is None:
+            raise RuntimeError("Missing BLS entry digest for publication state")
+        record_publication(config, deployment, entry_digest)
     logging.info("Published active iPXE entry for BLS file %s", entry.get("id", "selected deployment"))
 
 
@@ -371,9 +402,18 @@ def main():
         deployment = choose_boot_entry(status)
 
     config = read_config()
-    if deployment is not None and publication_matches(config, deployment):
-        logging.info("Selected deployment is already published; skipping")
-        return
+    bls_dir = args.boot_dir / "loader/entries"
+    if args.initial:
+        invalidate_publication()
+        _, entry = load_initial_entry(bls_dir, args.entry_id)
+        entry_digest = None
+    else:
+        _, entry = load_selected_entry(bls_dir, deployment)
+        entry_digest = bls_entry_digest(entry)
+        if publication_matches(config, deployment, entry_digest):
+            logging.info("Selected deployment and BLS entry are already published; skipping")
+            return
+        invalidate_publication()
 
     cert_path = args.client_cert or Path(config["vault_client_cert"])
     key_path = args.client_key or Path(config["vault_client_key"])
@@ -381,12 +421,15 @@ def main():
         if not credential.is_file():
             raise RuntimeError(f"Vault client credential not found: {credential}")
 
-    bls_dir = args.boot_dir / "loader/entries"
-    if args.initial:
-        _, entry = load_initial_entry(bls_dir, args.entry_id)
-    else:
-        _, entry = load_selected_entry(bls_dir, deployment)
-    publish_entry(config, entry, args.boot_dir, cert_path, key_path, deployment)
+    publish_entry(
+        config,
+        entry,
+        args.boot_dir,
+        cert_path,
+        key_path,
+        deployment,
+        entry_digest,
+    )
 
 
 if __name__ == "__main__":

@@ -3,7 +3,6 @@ Description=Publish selected bootc deployment for iPXE
 DefaultDependencies=no
 Wants=network-online.target
 After=local-fs.target network-online.target
-Before=shutdown.target
 ConditionPathExists=/boot/loader/entries
 
 [Service]
@@ -12,4 +11,4 @@ ExecStart=/usr/libexec/bootc-netboot-publish
 TimeoutStartSec=10min
 
 [Install]
-WantedBy=multi-user.target shutdown.target
+WantedBy=multi-user.target
