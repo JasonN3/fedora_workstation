@@ -1,0 +1,54 @@
+# Split custom work to separate image layer
+FROM workstation
+
+COPY rootfs.gaming/ /
+
+# Install RPM Fusion repositories for NVIDIA drivers
+RUN dnf install -y \
+      https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm \
+      https://download1.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm && \
+    dnf clean all
+
+# Install gaming and NVIDIA workloads dependencies
+RUN dnf install -y \
+      akmod-nvidia \
+      kernel-devel-matched \
+      xorg-x11-drv-nvidia-cuda \
+      xorg-x11-drv-nvidia-libs.i686 \
+      lutris \
+      steam-devices \
+      wine \
+      winetricks \
+      gamemode \
+      mangohud \
+      vulkan-loader.i686 \
+      mesa-vulkan-drivers.i686 && \
+    kernel_version="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}')" && \
+    akmods --force --kernels "$kernel_version" && \
+    modinfo -k "$kernel_version" nvidia >/dev/null && \
+    dnf clean all
+
+# Install Ollama for local AI workloads
+RUN if [ "$(uname -m)" = "x86_64" ]; \
+    then \
+      curl -fsSL https://ollama.com/install.sh | sh; \
+    fi
+
+# Cleanup
+RUN rm -Rf /var/cache/* \
+           /var/lib/dnf && \
+    find /var/log -type f -delete
+
+RUN for dir in lib log spool www; \
+    do \
+      find /var/${dir} -mindepth 1 -maxdepth 1 -type d | while read -r subdir; \
+      do \
+        basename="$(basename "$subdir")"; \
+        conf_file="/usr/lib/tmpfiles.d/${basename}.conf"; \
+        find "$subdir" -type d -printf "d %p %m %u %g - -\n" | tee -a "$conf_file"; \
+        find "$subdir" -type l -printf "L %p - - - - %l\n"   | tee -a "$conf_file"; \
+        find "$subdir" -type f -printf "f %p %m %u %g - -\n" | tee -a "$conf_file"; \
+      done; \
+    done
+
+RUN bootc container lint --skip=nonempty-run-tmp
