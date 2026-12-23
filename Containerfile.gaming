@@ -1,4 +1,6 @@
-# Split custom work to separate image layer
+# Map the blank RBD inside a privileged container running this image:
+# bootc install to-disk --filesystem ext4 /dev/rbd/poolname/image-name
+# Publish the initial BLS entry with /usr/libexec/bootc-netboot-publish --initial before PXE boot.
 FROM workstation
 
 COPY rootfs.gaming/ /
@@ -13,6 +15,14 @@ RUN dnf install -y \
 RUN dnf install -y \
       akmod-nvidia \
       kernel-devel-matched \
+      ceph-common \
+      ceph-fuse \
+      fuse-libs \
+      ca-certificates \
+      curl \
+      dracut-network \
+      jq \
+      python3-boto3 \
       xorg-x11-drv-nvidia-cuda \
       xorg-x11-drv-nvidia-libs.i686 \
       lutris \
@@ -26,12 +36,18 @@ RUN dnf install -y \
     kernel_version="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}')" && \
     akmods --force --kernels "$kernel_version" && \
     modinfo -k "$kernel_version" nvidia >/dev/null && \
+    dracut --force --no-hostonly \
+      "/usr/lib/modules/${kernel_version}/initramfs.img" "$kernel_version" && \
+    systemctl enable \
+      bootc-netboot-publish.service \
+      bootc-netboot-publish.path && \
     dnf clean all
 
 # Install Ollama for local AI workloads
 RUN if [ "$(uname -m)" = "x86_64" ]; \
     then \
-      curl -fsSL https://ollama.com/install.sh | sh; \
+      curl -fsSL https://ollama.com/install.sh -o /tmp/ollama-install.sh && \
+      sh /tmp/ollama-install.sh; \
     fi
 
 # Cleanup

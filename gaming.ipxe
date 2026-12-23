@@ -1,0 +1,14 @@
+#!ipxe
+
+dhcp || goto failed
+
+isset ${vault_identity_url} || goto missing_identity
+chain https://rgw/gaming/active.ipxe || goto failed
+
+:missing_identity
+echo Set vault_identity_url to the protected, host-specific mTLS identity initrd URL before chaining gaming.ipxe.
+goto failed
+
+:failed
+echo Gaming network boot failed.
+prompt Press any key to return to the iPXE shell && shell
