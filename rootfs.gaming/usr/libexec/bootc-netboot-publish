@@ -1,0 +1,441 @@
+#!/usr/bin/python3
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from urllib.parse import quote
+
+CONFIG_PATH = Path("/etc/bootc-netboot-publish.toml")
+DEFAULT_BLS_DIR = Path("/boot/loader/entries")
+PUBLISHED_STATE_PATH = Path("/var/lib/bootc-netboot-publish/published.json")
+
+
+def read_config():
+    with CONFIG_PATH.open("rb") as stream:
+        return tomllib.load(stream)
+
+
+def run_json(command, error_message):
+    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(error_message)
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"{error_message}: invalid JSON") from error
+
+
+def vault_secret(config, cert_path, key_path):
+    run_dir = Path("/run/bootc-netboot")
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(run_dir, 0o700)
+
+    base_command = [
+        "curl",
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--cacert",
+        config["vault_ca"],
+        "--cert",
+        str(cert_path),
+        "--key",
+        str(key_path),
+    ]
+
+    login_body = json.dumps({"name": config["vault_auth_name"]})
+    login = subprocess.run(
+        base_command
+        + [
+            "--header",
+            "Content-Type: application/json",
+            "--data-binary",
+            login_body,
+            f"{config['vault_addr'].rstrip('/')}/v1/{config['vault_auth_path']}",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if login.returncode:
+        raise RuntimeError("Vault certificate authentication failed")
+    try:
+        token = json.loads(login.stdout)["auth"]["client_token"]
+    except (json.JSONDecodeError, KeyError, TypeError) as error:
+        raise RuntimeError("Vault did not return a client token") from error
+
+    header_fd, header_path = tempfile.mkstemp(prefix="vault-header-", dir=run_dir)
+    try:
+        os.fchmod(header_fd, 0o600)
+        with os.fdopen(header_fd, "w", encoding="utf-8") as stream:
+            stream.write(f"X-Vault-Token: {token}\n")
+        del token
+        secret = subprocess.run(
+            base_command
+            + [
+                "--header",
+                f"@{header_path}",
+                f"{config['vault_addr'].rstrip('/')}/v1/{config['vault_secret_path']}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if secret.returncode:
+            raise RuntimeError("Failed to retrieve the RGW credential from Vault")
+        try:
+            fields = json.loads(secret.stdout)["data"]["data"]
+            access_key = fields[config["vault_access_key_field"]]
+            secret_key = fields[config["vault_secret_key_field"]]
+        except (json.JSONDecodeError, KeyError, TypeError) as error:
+            raise RuntimeError("Vault response lacks the configured RGW credential fields") from error
+        if not isinstance(access_key, str) or not isinstance(secret_key, str) or not access_key or not secret_key:
+            raise RuntimeError("Vault returned an empty or invalid RGW credential")
+        return access_key, secret_key
+    finally:
+        os.unlink(header_path)
+
+
+def deployment_identity(deployment):
+    try:
+        return {
+            "stateroot": deployment["stateroot"],
+            "checksum": deployment["checksum"],
+            "serial": str(deployment["deploySerial"]),
+        }
+    except (KeyError, TypeError) as error:
+        raise RuntimeError("Could not identify a bootc deployment") from error
+
+
+def resolve_ostree_bootlink(bootlink, sysroot=Path("/")):
+    path = Path(bootlink)
+    parts = path.parts
+    if (
+        len(parts) != 6
+        or parts[0] != "/"
+        or parts[1] != "ostree"
+        or not parts[2].startswith("boot.")
+        or not parts[2][5:].isdigit()
+        or not parts[5].isdigit()
+    ):
+        return None
+
+    try:
+        root = sysroot.resolve(strict=True)
+        deploy_root = (root / "ostree/deploy").resolve(strict=True)
+        resolved = (root / Path(*parts[1:])).resolve(strict=True)
+        relative = resolved.relative_to(deploy_root)
+    except (OSError, ValueError):
+        return None
+    if len(relative.parts) != 3 or relative.parts[1] != "deploy":
+        return None
+    checksum, separator, serial = relative.parts[2].rpartition(".")
+    if not separator or not serial.isdigit():
+        return None
+    return {
+        "stateroot": relative.parts[0],
+        "checksum": checksum,
+        "serial": serial,
+    }
+
+
+def choose_boot_entry(status_doc):
+    try:
+        status = status_doc["status"]
+        if status.get("rollbackQueued"):
+            selected = status.get("rollback")
+        else:
+            staged = status.get("staged")
+            selected = staged if staged and not staged.get("downloadOnly", False) else status.get("booted")
+        return deployment_identity(selected["ostree"])
+    except (AttributeError, KeyError, TypeError) as error:
+        raise RuntimeError("Could not determine the bootc deployment selected for next boot") from error
+
+
+def parse_bls_entry(path):
+    entry = {"initrd": []}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition(" ")
+        if not separator:
+            continue
+        value = value.strip()
+        if key == "initrd":
+            entry["initrd"].extend(shlex.split(value))
+        elif key in {"linux", "efi", "options"}:
+            entry[key] = value
+    return entry
+
+
+def matches_deployment(entry, deployment, sysroot=Path("/")):
+    options = entry.get("options")
+    if not options:
+        return False
+    for option in shlex.split(options):
+        if not option.startswith("ostree="):
+            continue
+        resolved = resolve_ostree_bootlink(option.split("=", 1)[1], sysroot)
+        if resolved == deployment:
+            return True
+    return False
+
+
+def load_selected_entry(bls_dir, deployment, sysroot=Path("/")):
+    matches = []
+    for path in sorted(bls_dir.glob("*.conf")):
+        entry = parse_bls_entry(path)
+        if matches_deployment(entry, deployment, sysroot):
+            matches.append((path, entry))
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected one BLS entry for the selected deployment, found {len(matches)}")
+    return matches[0]
+
+
+def bls_entry_digest(entry):
+    fields = {
+        key: entry.get(key)
+        for key in ("linux", "efi", "initrd", "options")
+    }
+    encoded = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def publication_record(config, deployment, entry_digest):
+    return {
+        "deployment": deployment,
+        "entry_digest": entry_digest,
+        "target": {
+            "endpoint": config["rgw_endpoint"],
+            "bucket": config["rgw_bucket"],
+            "prefix": config["rgw_prefix"].strip("/"),
+            "public_base": config["rgw_public_base"].rstrip("/"),
+            "region": config["rgw_region"],
+        },
+    }
+
+
+def publication_matches(config, deployment, entry_digest, state_path=PUBLISHED_STATE_PATH):
+    try:
+        with state_path.open(encoding="utf-8") as stream:
+            recorded = json.load(stream)
+    except FileNotFoundError:
+        return False
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"Invalid publication state file: {state_path}") from error
+    return recorded == publication_record(config, deployment, entry_digest)
+
+
+def invalidate_publication(state_path=PUBLISHED_STATE_PATH):
+    try:
+        state_path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def record_publication(config, deployment, entry_digest, state_path=PUBLISHED_STATE_PATH):
+    state_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    fd, temporary_path = tempfile.mkstemp(prefix="published-", dir=state_path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(
+                publication_record(config, deployment, entry_digest),
+                stream,
+                sort_keys=True,
+            )
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, state_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+
+def load_initial_entry(bls_dir, entry_id):
+    if entry_id:
+        path = bls_dir / f"{entry_id}.conf"
+        if not path.is_file():
+            raise RuntimeError(f"BLS entry not found: {path}")
+        return path, parse_bls_entry(path)
+    matches = []
+    for path in sorted(bls_dir.glob("*.conf")):
+        entry = parse_bls_entry(path)
+        if entry.get("options"):
+            matches.append((path, entry))
+    if len(matches) != 1:
+        raise RuntimeError(f"Initial publishing needs exactly one BLS entry or --entry-id; found {len(matches)}")
+    return matches[0]
+
+
+def resolve_boot_file(boot_dir, bls_path):
+    relative = Path(bls_path.lstrip("/"))
+    if relative.is_absolute() or ".." in relative.parts:
+        raise RuntimeError(f"Unsafe BLS boot-file path: {bls_path}")
+    root = boot_dir.resolve()
+    path = (root / relative).resolve(strict=True)
+    if os.path.commonpath((str(root), str(path))) != str(root) or not path.is_file():
+        raise RuntimeError(f"BLS boot file is outside the boot filesystem: {bls_path}")
+    return path
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def publish_entry(
+    config,
+    entry,
+    boot_dir,
+    cert_path,
+    key_path,
+    deployment=None,
+    entry_digest=None,
+):
+    linux_value = entry.get("linux") or entry.get("efi")
+    options = entry.get("options")
+    initrd_values = entry.get("initrd", [])
+    if not linux_value or not options or not initrd_values:
+        raise RuntimeError("Selected BLS entry must contain linux/efi, options, and initrd fields")
+    if any(char in options for char in "\r\n"):
+        raise RuntimeError("BLS options contain an invalid line break")
+
+    kernel_value = shlex.split(linux_value)
+    if len(kernel_value) != 1:
+        raise RuntimeError("Unsupported BLS kernel path")
+    artifacts = [resolve_boot_file(boot_dir, kernel_value[0])]
+    artifacts.extend(resolve_boot_file(boot_dir, item) for item in initrd_values)
+
+    access_key, secret_key = vault_secret(config, cert_path, key_path)
+    try:
+        import boto3
+        from botocore.config import Config
+        from botocore.exceptions import BotoCoreError, ClientError
+    except ImportError as error:
+        raise RuntimeError("The python3-boto3 package is required to publish boot artifacts") from error
+    try:
+        client = boto3.client(
+            "s3",
+            endpoint_url=config["rgw_endpoint"],
+            region_name=config["rgw_region"],
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
+            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        )
+    except (BotoCoreError, ClientError) as error:
+        raise RuntimeError("Failed to initialize the RGW client") from error
+    finally:
+        del access_key, secret_key
+
+    prefix = config["rgw_prefix"].strip("/")
+    object_keys = []
+    for index, path in enumerate(artifacts):
+        digest = sha256_file(path)
+        kind = "vmlinuz" if index == 0 else f"initrd-{index - 1}"
+        key = "/".join(part for part in (prefix, "artifacts", digest, kind) if part)
+        try:
+            client.upload_file(
+                str(path),
+                config["rgw_bucket"],
+                key,
+                ExtraArgs={
+                    "CacheControl": "public, max-age=31536000, immutable",
+                    "ContentType": "application/octet-stream",
+                },
+            )
+        except (BotoCoreError, ClientError) as error:
+            raise RuntimeError(f"Failed to publish boot artifact {key}") from error
+        object_keys.append(key)
+
+    base_url = config["rgw_public_base"].rstrip("/")
+    lines = [
+        "#!ipxe",
+        f"kernel {base_url}/{quote(object_keys[0], safe='/')} {options}",
+    ]
+    lines.extend(f"initrd {base_url}/{quote(key, safe='/')}" for key in object_keys[1:])
+    lines.extend(("initrd ${vault_identity_url}", "boot", ""))
+    generated = "\n".join(lines).encode("utf-8")
+    active_key = "/".join(part for part in (prefix, "active.ipxe") if part)
+    try:
+        client.put_object(
+            Bucket=config["rgw_bucket"],
+            Key=active_key,
+            Body=generated,
+            ContentType="text/plain",
+            CacheControl="no-cache, no-store, must-revalidate",
+        )
+    except (BotoCoreError, ClientError) as error:
+        raise RuntimeError("Failed to publish the active iPXE configuration") from error
+    if deployment is not None:
+        if entry_digest is None:
+            raise RuntimeError("Missing BLS entry digest for publication state")
+        record_publication(config, deployment, entry_digest)
+    logging.info("Published active iPXE entry for BLS file %s", entry.get("id", "selected deployment"))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--initial", action="store_true")
+    parser.add_argument("--boot-dir", type=Path, default=Path("/boot"))
+    parser.add_argument("--entry-id")
+    parser.add_argument("--client-cert", type=Path)
+    parser.add_argument("--client-key", type=Path)
+    args = parser.parse_args()
+
+    deployment = None
+    if not args.initial:
+        status = run_json(["bootc", "status", "--format=json"], "Failed to read bootc status")
+        deployment = choose_boot_entry(status)
+
+    config = read_config()
+    bls_dir = args.boot_dir / "loader/entries"
+    if args.initial:
+        invalidate_publication()
+        _, entry = load_initial_entry(bls_dir, args.entry_id)
+        entry_digest = None
+    else:
+        _, entry = load_selected_entry(bls_dir, deployment)
+        entry_digest = bls_entry_digest(entry)
+        if publication_matches(config, deployment, entry_digest):
+            logging.info("Selected deployment and BLS entry are already published; skipping")
+            return
+        invalidate_publication()
+
+    cert_path = args.client_cert or Path(config["vault_client_cert"])
+    key_path = args.client_key or Path(config["vault_client_key"])
+    for credential in (cert_path, key_path):
+        if not credential.is_file():
+            raise RuntimeError(f"Vault client credential not found: {credential}")
+
+    publish_entry(
+        config,
+        entry,
+        args.boot_dir,
+        cert_path,
+        key_path,
+        deployment,
+        entry_digest,
+    )
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    try:
+        main()
+    except (KeyError, OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
+        print(f"bootc-netboot-publish: {error}", file=sys.stderr)
+        sys.exit(1)

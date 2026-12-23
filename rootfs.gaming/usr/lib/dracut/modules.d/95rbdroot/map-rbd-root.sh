@@ -1,0 +1,71 @@
+#!/bin/bash
+
+. /lib/dracut-lib.sh
+. /lib/dracut/modules.d/95rbdroot/rbd-root-lib.sh
+. /etc/rbd-root.conf
+
+target=$(getarg rd.rbd=)
+[ -n "$target" ] || exit 0
+rbd_root_parse "$target" || die "Invalid RBD target: $target"
+[ -e /run/rbd-root-mapped ] && exit 0
+
+[ -r "$VAULT_CLIENT_CERT" ] || die "Vault client certificate is missing from the host identity initrd"
+[ -r "$VAULT_CLIENT_KEY" ] || die "Vault client key is missing from the host identity initrd"
+
+install -d -m 0700 /run/bootc-vault
+install -m 0600 "$VAULT_CLIENT_CERT" /run/bootc-vault/client.crt
+install -m 0600 "$VAULT_CLIENT_KEY" /run/bootc-vault/client.key
+
+install -d -m 0700 /run/ceph
+keyfile=/run/ceph/rbd-root.key
+headerfile=/run/ceph/vault-token-header
+trap 'rm -f "$keyfile" "$headerfile" "$VAULT_CLIENT_CERT" "$VAULT_CLIENT_KEY"' EXIT
+
+payload=$(jq --null-input --compact-output \
+    --arg name "$VAULT_AUTH_NAME" \
+    '{name: $name}') ||
+    die "Failed to create the Vault certificate login request"
+
+login=$(curl --silent --show-error --fail \
+    --cacert "$VAULT_CA" \
+    --cert "$VAULT_CLIENT_CERT" \
+    --key "$VAULT_CLIENT_KEY" \
+    --header 'Content-Type: application/json' \
+    --data "$payload" \
+    "$VAULT_ADDR/v1/$VAULT_AUTH_PATH") || die "Vault certificate authentication failed"
+unset payload
+token=$(printf '%s' "$login" | jq --exit-status --raw-output '.auth.client_token') ||
+    die "Vault did not return an authentication token"
+unset login
+
+printf 'X-Vault-Token: %s\n' "$token" > "$headerfile"
+chmod 0600 "$headerfile"
+response=$(curl --silent --show-error --fail \
+    --cacert "$VAULT_CA" \
+    --cert "$VAULT_CLIENT_CERT" \
+    --key "$VAULT_CLIENT_KEY" \
+    --header "@$headerfile" \
+    "$VAULT_ADDR/v1/$VAULT_SECRET_PATH") || die "Failed to retrieve the CephX key from Vault"
+unset token
+rm -f "$headerfile"
+
+key=$(printf '%s' "$response" | jq --exit-status --raw-output ".data.data[\"$VAULT_SECRET_FIELD\"]") ||
+    die "Vault response does not contain the configured CephX key field"
+unset response
+
+printf '%s' "$key" > "$keyfile"
+unset key
+chmod 0600 "$keyfile"
+
+device=$(rbd map "$RBD_ROOT_TARGET" \
+    --id "$CEPH_CLIENT_ID" \
+    --keyfile "$keyfile" \
+    --conf /etc/ceph/ceph.conf) ||
+    die "Failed to map the RBD root image"
+case "$device" in
+    /dev/*) ;;
+    *) die "RBD map did not return a device path" ;;
+esac
+
+wait_for_dev "$device" || die "Mapped RBD root device did not appear"
+touch /run/rbd-root-mapped

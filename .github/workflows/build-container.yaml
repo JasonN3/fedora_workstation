@@ -20,17 +20,36 @@ on:
       - published
 
   schedule:
-    # Patch Tuesday (Second Tuesday of the month)
-    - cron: "0 9 8-14 * 2"
+    # Run on Tuesdays; schedule-check limits scheduled builds to the second Tuesday.
+    - cron: "0 9 * * 2"
 
 jobs:
+  schedule-check:
+    name: Check Patch Tuesday
+    runs-on: ubuntu-latest
+    outputs:
+      run-build: ${{ steps.check.outputs.run-build }}
+    steps:
+      - id: check
+        shell: bash
+        run: |
+          day_of_month=$(date -u +%-d)
+          if [[ "$GITHUB_EVENT_NAME" != "schedule" ]] || (( day_of_month >= 8 && day_of_month <= 14 )); then
+            echo "run-build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run-build=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build-container:
+    needs: schedule-check
+    if: needs.schedule-check.outputs.run-build == 'true'
     strategy:
       fail-fast: false
       matrix:
         variant:
           - gnome
           - xfce
+          - gaming
         arch:
           - amd64
           - arm64
@@ -39,6 +58,9 @@ jobs:
             os: ubuntu-24.04
           - arch: arm64
             os: ubuntu-24.04-arm
+        exclude:
+          - variant: gaming
+            arch: arm64
     name: Build Container Image
     runs-on: ${{ matrix.os }}
     permissions:

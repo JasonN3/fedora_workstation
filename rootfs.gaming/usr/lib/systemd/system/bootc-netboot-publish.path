@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch bootc boot entries for iPXE updates
+After=local-fs.target
+
+[Path]
+PathChanged=/boot/loader/entries
+PathChanged=/boot/grub2/grubenv
+Unit=bootc-netboot-publish.service
+
+[Install]
+WantedBy=multi-user.target
