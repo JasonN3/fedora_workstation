@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 CONFIG_PATH = Path("/etc/bootc-netboot-publish.toml")
 DEFAULT_BLS_DIR = Path("/boot/loader/entries")
+PUBLISHED_STATE_PATH = Path("/var/lib/bootc-netboot-publish/published.json")
 
 
 def read_config():
@@ -114,15 +115,36 @@ def deployment_identity(deployment):
         raise RuntimeError("Could not identify a bootc deployment") from error
 
 
-def booted_deployment(status_doc):
+def resolve_ostree_bootlink(bootlink, sysroot=Path("/")):
+    path = Path(bootlink)
+    parts = path.parts
+    if (
+        len(parts) != 6
+        or parts[0] != "/"
+        or parts[1] != "ostree"
+        or not parts[2].startswith("boot.")
+        or not parts[2][5:].isdigit()
+        or not parts[5].isdigit()
+    ):
+        return None
+
     try:
-        return deployment_identity(status_doc["status"]["booted"]["ostree"])
-    except (AttributeError, KeyError, TypeError) as error:
-        raise RuntimeError("Could not determine the currently booted bootc deployment") from error
-
-
-def booted_differs_from_next(status_doc, next_deployment):
-    return booted_deployment(status_doc) != next_deployment
+        root = sysroot.resolve(strict=True)
+        deploy_root = (root / "ostree/deploy").resolve(strict=True)
+        resolved = (root / Path(*parts[1:])).resolve(strict=True)
+        relative = resolved.relative_to(deploy_root)
+    except (OSError, ValueError):
+        return None
+    if len(relative.parts) != 3 or relative.parts[1] != "deploy":
+        return None
+    checksum, separator, serial = relative.parts[2].rpartition(".")
+    if not separator or not serial.isdigit():
+        return None
+    return {
+        "stateroot": relative.parts[0],
+        "checksum": checksum,
+        "serial": serial,
+    }
 
 
 def choose_boot_entry(status_doc):
@@ -155,33 +177,68 @@ def parse_bls_entry(path):
     return entry
 
 
-def matches_deployment(entry, deployment):
+def matches_deployment(entry, deployment, sysroot=Path("/")):
     options = entry.get("options")
     if not options:
         return False
-    expected = [
-        deployment["stateroot"],
-        deployment["checksum"],
-        deployment["serial"],
-    ]
     for option in shlex.split(options):
         if not option.startswith("ostree="):
             continue
-        parts = option.split("=", 1)[1].strip("/").split("/")
-        if len(parts) >= 5 and parts[0] == "ostree" and parts[1].startswith("boot.") and parts[-3:] == expected:
+        resolved = resolve_ostree_bootlink(option.split("=", 1)[1], sysroot)
+        if resolved == deployment:
             return True
     return False
 
 
-def load_selected_entry(bls_dir, deployment):
+def load_selected_entry(bls_dir, deployment, sysroot=Path("/")):
     matches = []
     for path in sorted(bls_dir.glob("*.conf")):
         entry = parse_bls_entry(path)
-        if matches_deployment(entry, deployment):
+        if matches_deployment(entry, deployment, sysroot):
             matches.append((path, entry))
     if len(matches) != 1:
         raise RuntimeError(f"Expected one BLS entry for the selected deployment, found {len(matches)}")
     return matches[0]
+
+
+def publication_record(config, deployment):
+    return {
+        "deployment": deployment,
+        "target": {
+            "endpoint": config["rgw_endpoint"],
+            "bucket": config["rgw_bucket"],
+            "prefix": config["rgw_prefix"].strip("/"),
+            "public_base": config["rgw_public_base"].rstrip("/"),
+            "region": config["rgw_region"],
+        },
+    }
+
+
+def publication_matches(config, deployment, state_path=PUBLISHED_STATE_PATH):
+    try:
+        with state_path.open(encoding="utf-8") as stream:
+            recorded = json.load(stream)
+    except FileNotFoundError:
+        return False
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"Invalid publication state file: {state_path}") from error
+    return recorded == publication_record(config, deployment)
+
+
+def record_publication(config, deployment, state_path=PUBLISHED_STATE_PATH):
+    state_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    fd, temporary_path = tempfile.mkstemp(prefix="published-", dir=state_path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(publication_record(config, deployment), stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, state_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
 
 
 def load_initial_entry(bls_dir, entry_id):
@@ -219,7 +276,7 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def publish_entry(config, entry, boot_dir, cert_path, key_path):
+def publish_entry(config, entry, boot_dir, cert_path, key_path, deployment=None):
     linux_value = entry.get("linux") or entry.get("efi")
     options = entry.get("options")
     initrd_values = entry.get("initrd", [])
@@ -294,34 +351,30 @@ def publish_entry(config, entry, boot_dir, cert_path, key_path):
         )
     except (BotoCoreError, ClientError) as error:
         raise RuntimeError("Failed to publish the active iPXE configuration") from error
+    if deployment is not None:
+        record_publication(config, deployment)
     logging.info("Published active iPXE entry for BLS file %s", entry.get("id", "selected deployment"))
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--initial", action="store_true")
-    parser.add_argument(
-        "--only-if-booted-differs",
-        action="store_true",
-        help="publish only when the booted deployment differs from bootc's next-boot deployment",
-    )
     parser.add_argument("--boot-dir", type=Path, default=Path("/boot"))
     parser.add_argument("--entry-id")
     parser.add_argument("--client-cert", type=Path)
     parser.add_argument("--client-key", type=Path)
     args = parser.parse_args()
 
-    if args.initial and args.only_if_booted_differs:
-        raise RuntimeError("--initial cannot be combined with --only-if-booted-differs")
     deployment = None
     if not args.initial:
         status = run_json(["bootc", "status", "--format=json"], "Failed to read bootc status")
         deployment = choose_boot_entry(status)
-        if args.only_if_booted_differs and not booted_differs_from_next(status, deployment):
-            logging.info("Booted deployment already matches bootc's next-boot deployment; skipping")
-            return
 
     config = read_config()
+    if deployment is not None and publication_matches(config, deployment):
+        logging.info("Selected deployment is already published; skipping")
+        return
+
     cert_path = args.client_cert or Path(config["vault_client_cert"])
     key_path = args.client_key or Path(config["vault_client_key"])
     for credential in (cert_path, key_path):
@@ -333,7 +386,7 @@ def main():
         _, entry = load_initial_entry(bls_dir, args.entry_id)
     else:
         _, entry = load_selected_entry(bls_dir, deployment)
-    publish_entry(config, entry, args.boot_dir, cert_path, key_path)
+    publish_entry(config, entry, args.boot_dir, cert_path, key_path, deployment)
 
 
 if __name__ == "__main__":

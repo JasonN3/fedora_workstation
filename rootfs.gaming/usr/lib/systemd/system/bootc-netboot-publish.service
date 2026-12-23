@@ -8,7 +8,7 @@ ConditionPathExists=/boot/loader/entries
 
 [Service]
 Type=oneshot
-ExecStart=/usr/libexec/bootc-netboot-publish --only-if-booted-differs
+ExecStart=/usr/libexec/bootc-netboot-publish
 TimeoutStartSec=10min
 
 [Install]
