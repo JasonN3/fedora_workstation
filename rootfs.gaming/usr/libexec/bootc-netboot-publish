@@ -172,7 +172,9 @@ def parse_bls_entry(path):
         value = value.strip()
         if key == "initrd":
             entry["initrd"].extend(shlex.split(value))
-        elif key in {"linux", "efi", "options"}:
+        elif key == "options":
+            entry[key] = " ".join(filter(None, (entry.get(key), value)))
+        elif key in {"linux", "efi"}:
             entry[key] = value
     return entry
 

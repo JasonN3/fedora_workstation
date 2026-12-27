@@ -5,9 +5,25 @@
 . /etc/rbd-root.conf
 
 target=$(getarg rd.rbd=)
-[ -n "$target" ] || exit 0
+restore_xtrace=0
+case $- in
+    *x*) restore_xtrace=1; set +x ;;
+esac
+if [ -z "$target" ]; then
+    if [ "$restore_xtrace" -eq 1 ]; then
+        set -x
+    fi
+    unset target restore_xtrace
+    return 0
+fi
 rbd_root_parse "$target" || die "Invalid RBD target: $target"
-[ -e /run/rbd-root-mapped ] && exit 0
+if [ -e /run/rbd-root-mapped ]; then
+    if [ "$restore_xtrace" -eq 1 ]; then
+        set -x
+    fi
+    unset target restore_xtrace
+    return 0
+fi
 
 [ -r "$VAULT_CLIENT_CERT" ] || die "Vault client certificate is missing from the host identity initrd"
 [ -r "$VAULT_CLIENT_KEY" ] || die "Vault client key is missing from the host identity initrd"
@@ -56,6 +72,10 @@ unset response
 printf '%s' "$key" > "$keyfile"
 unset key
 chmod 0600 "$keyfile"
+if [ "$restore_xtrace" -eq 1 ]; then
+    set -x
+fi
+unset restore_xtrace
 
 device=$(rbd map "$RBD_ROOT_TARGET" \
     --id "$CEPH_CLIENT_ID" \

@@ -8,6 +8,8 @@ ConditionPathExists=/boot/loader/entries
 [Service]
 Type=oneshot
 ExecStart=/usr/libexec/bootc-netboot-publish
+Restart=on-failure
+RestartSec=5min
 TimeoutStartSec=10min
 
 [Install]

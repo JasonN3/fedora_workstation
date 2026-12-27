@@ -53,6 +53,19 @@ class PublisherTests(unittest.TestCase):
                 )
             )
 
+    def test_parse_bls_entry_appends_repeated_options(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bls = Path(temp_dir) / "entry.conf"
+            bls.write_text(
+                "options root=UUID=abc\noptions ip=dhcp rd.neednet=1\n",
+                encoding="utf-8",
+            )
+            entry = PUBLISHER.parse_bls_entry(bls)
+            self.assertEqual(
+                entry["options"],
+                "root=UUID=abc ip=dhcp rd.neednet=1",
+            )
+
     def test_publication_marker_skips_only_last_successful_selection(self):
         config = {
             "rgw_endpoint": "https://rgw",

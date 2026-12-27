@@ -14,7 +14,7 @@ installkernel() {
 }
 
 install() {
-    inst_multiple rbd curl jq
+    inst_multiple rbd curl jq install chmod touch rm
     inst_simple "$moddir/rbd-root.conf" /etc/rbd-root.conf
     inst_simple /etc/ceph/ceph.conf
     inst_simple /etc/pki/tls/certs/ca-bundle.crt

@@ -33,7 +33,11 @@ RUN dnf install -y \
       mangohud \
       vulkan-loader.i686 \
       mesa-vulkan-drivers.i686 && \
-    kernel_version="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}')" && \
+    kernel_version="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' | \
+      while IFS= read -r version; do \
+        [ -d "/usr/src/kernels/${version}" ] && printf '%s\n' "$version"; \
+      done | sort -V | tail -n 1)" && \
+    [ -n "$kernel_version" ] || { echo "No installed kernel-core has matching kernel-devel headers" >&2; exit 1; } && \
     akmods --force --kernels "$kernel_version" && \
     modinfo -k "$kernel_version" nvidia >/dev/null && \
     dracut --force --no-hostonly \
@@ -47,7 +51,8 @@ RUN dnf install -y \
 RUN if [ "$(uname -m)" = "x86_64" ]; \
     then \
       curl -fsSL https://ollama.com/install.sh -o /tmp/ollama-install.sh && \
-      sh /tmp/ollama-install.sh; \
+      sh /tmp/ollama-install.sh && \
+      usermod --home /var/lib/ollama ollama; \
     fi
 
 # Cleanup
