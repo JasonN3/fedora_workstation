@@ -23,6 +23,13 @@ def read_config():
         return tomllib.load(stream)
 
 
+def discover_settings():
+    return run_json(
+        ["/usr/libexec/bootc-netboot-discovery"],
+        "Failed to discover Vault and RGW settings from DNS",
+    )
+
+
 def run_json(command, error_message):
     result = subprocess.run(command, check=False, capture_output=True, text=True)
     if result.returncode:
@@ -404,6 +411,8 @@ def main():
         deployment = choose_boot_entry(status)
 
     config = read_config()
+    config.update(discover_settings())
+    config["vault_secret_path"] = config["vault_publisher_secret_path"]
     bls_dir = args.boot_dir / "loader/entries"
     if args.initial:
         invalidate_publication()

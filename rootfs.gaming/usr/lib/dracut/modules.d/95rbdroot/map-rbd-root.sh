@@ -28,6 +28,20 @@ fi
 [ -r "$VAULT_CLIENT_CERT" ] || die "Vault client certificate is missing from the host identity initrd"
 [ -r "$VAULT_CLIENT_KEY" ] || die "Vault client key is missing from the host identity initrd"
 
+discovery=$(/usr/libexec/bootc-netboot-discovery --rbd-only) ||
+    die "Failed to discover Vault settings from DNS"
+VAULT_ADDR=$(printf '%s' "$discovery" | jq --exit-status --raw-output '.vault_addr') ||
+    die "DNS discovery did not return a Vault endpoint"
+VAULT_AUTH_PATH=$(printf '%s' "$discovery" | jq --exit-status --raw-output '.vault_auth_path') ||
+    die "DNS discovery did not return a Vault authentication path"
+VAULT_AUTH_NAME=$(printf '%s' "$discovery" | jq --exit-status --raw-output '.vault_auth_name') ||
+    die "DNS discovery did not return a Vault authentication name"
+VAULT_SECRET_PATH=$(printf '%s' "$discovery" | jq --exit-status --raw-output '.vault_rbd_secret_path') ||
+    die "DNS discovery did not return a CephX secret path"
+VAULT_SECRET_FIELD=$(printf '%s' "$discovery" | jq --exit-status --raw-output '.vault_rbd_secret_field') ||
+    die "DNS discovery did not return a CephX secret field"
+unset discovery
+
 install -d -m 0700 /run/bootc-vault
 install -m 0600 "$VAULT_CLIENT_CERT" /run/bootc-vault/client.crt
 install -m 0600 "$VAULT_CLIENT_KEY" /run/bootc-vault/client.key
