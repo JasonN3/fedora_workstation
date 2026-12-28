@@ -148,6 +148,7 @@ jobs:
         variant:
           - gnome
           - xfce
+          - gaming
     runs-on: ubuntu-24.04
     needs: build-container
     permissions:
@@ -184,9 +185,12 @@ jobs:
             podman manifest add ${tag} \
               docker://${tag}-amd64 \
               --arch amd64
-            podman manifest add ${tag} \
-              docker://${tag}-arm64 \
-              --arch arm64
+            if [[ "${{ matrix.variant }}" != "gaming" ]]
+            then
+              podman manifest add ${tag} \
+                docker://${tag}-arm64 \
+                --arch arm64
+            fi
           done
 
       - name: Push manifest
