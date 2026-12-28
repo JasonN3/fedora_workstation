@@ -29,6 +29,7 @@ RUN dnf install -y \
       polkit \
       python3-boto3 \
       systemd \
+      systemd-boot-unsigned \
       util-linux-core \
       xorg-x11-drv-nvidia-cuda \
       xorg-x11-drv-nvidia-libs.i686 \
