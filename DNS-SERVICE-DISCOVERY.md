@@ -58,5 +58,6 @@ image using `rd.rbd=`.
 
 The installed system uses systemd-networkd for wired DHCP and
 systemd-resolved for DNS. NetworkManager and Wi-Fi support are not installed.
-`run0` is the privilege elevation command, and `/usr/bin/sudo` is a compatibility
-symlink to it.
+`run0` is the privilege elevation command. A `/usr/local/bin/sudo` symlink
+points to `run0` for command-name compatibility, while Fedora's protected
+`/usr/bin/sudo` package remains installed.

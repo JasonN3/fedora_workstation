@@ -15,6 +15,7 @@ RUN dnf install -y \
 # Install gaming and NVIDIA workloads dependencies
 RUN dnf install -y \
       akmod-nvidia \
+      kernel-core \
       kernel-devel-matched \
       ceph-common \
       ceph-fuse \
@@ -41,17 +42,19 @@ RUN dnf install -y \
       mesa-vulkan-drivers.i686 && \
     if rpm -q NetworkManager >/dev/null 2>&1; then dnf remove -y NetworkManager; fi && \
     if rpm -q bootupd >/dev/null 2>&1; then dnf remove -y bootupd; fi && \
-    if rpm -q sudo >/dev/null 2>&1; then dnf remove -y sudo; fi && \
     rm -f /usr/lib/ostree/prepare-root.conf /etc/ostree/prepare-root.conf && \
     rm -rf /usr/lib/bootupd/updates && \
     systemctl --root=/ enable systemd-networkd.service systemd-resolved.service && \
     ln -snf ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf && \
-    ln -s /usr/bin/run0 /usr/bin/sudo && \
+    install -d /usr/local/bin && \
+    ln -sfn /usr/bin/run0 /usr/local/bin/sudo && \
     kernel_version="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' | \
       while IFS= read -r version; do \
-        [ -d "/usr/src/kernels/${version}" ] && printf '%s\n' "$version"; \
+        [ -d "/usr/src/kernels/${version}" ] && \
+          [ -d "/usr/lib/modules/${version}" ] && \
+          printf '%s\n' "$version"; \
       done | sort -V | tail -n 1)" && \
-    [ -n "$kernel_version" ] || { echo "No installed kernel-core has matching kernel-devel headers" >&2; exit 1; } && \
+    [ -n "$kernel_version" ] || { echo "No installed kernel-core has matching kernel-devel headers and module files" >&2; exit 1; } && \
     akmods --force --kernels "$kernel_version" && \
     modinfo -k "$kernel_version" nvidia >/dev/null && \
     dracut --force --no-hostonly \
