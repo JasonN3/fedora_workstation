@@ -9,7 +9,7 @@ case $environment in
   xfce)
     environment=xfce-desktop-environment
     ;;
-  gnome)
+  gnome|gaming)
     environment=workstation-product-environment
     ;;
   *)

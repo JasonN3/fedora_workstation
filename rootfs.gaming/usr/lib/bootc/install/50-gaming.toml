@@ -1,0 +1,9 @@
+[install.filesystem.root]
+type = "ext4"
+
+[install]
+kargs = [
+  "ip=dhcp",
+  "rd.neednet=1",
+  "rd.rbd=poolname/image-name",
+]

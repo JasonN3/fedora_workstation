@@ -1,0 +1,91 @@
+# Install the gaming image to a blank RBD-backed disk with bootc install to-disk.
+# For VM testing, attach that RBD as a disk and boot its systemd-boot ESP directly;
+# the initramfs skips remapping when the root device is already present.
+# Publish the initial BLS entry with /usr/libexec/bootc-netboot-publish --initial before PXE boot.
+FROM workstation
+
+COPY rootfs.gaming/ /
+
+# Install RPM Fusion repositories for NVIDIA drivers
+RUN dnf install -y \
+      https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm \
+      https://download1.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm && \
+    dnf clean all
+
+# Install gaming and NVIDIA workloads dependencies
+RUN dnf install -y \
+      akmod-nvidia \
+      kernel-core \
+      kernel-devel-matched \
+      ceph-common \
+      ceph-fuse \
+      fuse-libs \
+      ca-certificates \
+      curl \
+      dracut-network \
+      bind-utils \
+      jq \
+      NetworkManager \
+      polkit \
+      python3-boto3 \
+      systemd \
+      systemd-boot-unsigned \
+      util-linux-core \
+      xorg-x11-drv-nvidia-cuda \
+      xorg-x11-drv-nvidia-libs.i686 \
+      lutris \
+      steam-devices \
+      wine \
+      winetricks \
+      gamemode \
+      mangohud \
+      vulkan-loader.i686 \
+      mesa-vulkan-drivers.i686 && \
+    if rpm -q bootupd >/dev/null 2>&1; then dnf remove -y bootupd; fi && \
+    rm -f /usr/lib/ostree/prepare-root.conf /etc/ostree/prepare-root.conf && \
+    rm -rf /usr/lib/bootupd/updates && \
+    systemctl --root=/ enable NetworkManager.service NetworkManager-wait-online.service && \
+    install -d /usr/local/bin && \
+    ln -sfn /usr/bin/run0 /usr/local/bin/sudo && \
+    kernel_version="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' | \
+      while IFS= read -r version; do \
+        [ -d "/usr/src/kernels/${version}" ] && \
+          [ -d "/usr/lib/modules/${version}" ] && \
+          printf '%s\n' "$version"; \
+      done | sort -V | tail -n 1)" && \
+    [ -n "$kernel_version" ] || { echo "No installed kernel-core has matching kernel-devel headers and module files" >&2; exit 1; } && \
+    akmods --force --kernels "$kernel_version" && \
+    modinfo -k "$kernel_version" nvidia >/dev/null && \
+    dracut --force --no-hostonly \
+      "/usr/lib/modules/${kernel_version}/initramfs.img" "$kernel_version" && \
+    systemctl enable \
+      bootc-netboot-publish.service \
+      bootc-netboot-publish.path && \
+    dnf clean all
+
+# Install Ollama for local AI workloads
+RUN if [ "$(uname -m)" = "x86_64" ]; \
+    then \
+      curl -fsSL https://ollama.com/install.sh -o /tmp/ollama-install.sh && \
+      sh /tmp/ollama-install.sh && \
+      usermod --home /var/lib/ollama ollama; \
+    fi
+
+# Cleanup
+RUN rm -Rf /var/cache/* \
+           /var/lib/dnf && \
+    find /var/log -type f -delete
+
+RUN for dir in lib log spool www; \
+    do \
+      find /var/${dir} -mindepth 1 -maxdepth 1 -type d | while read -r subdir; \
+      do \
+        basename="$(basename "$subdir")"; \
+        conf_file="/usr/lib/tmpfiles.d/${basename}.conf"; \
+        find "$subdir" -type d -printf "d %p %m %u %g - -\n" | tee -a "$conf_file"; \
+        find "$subdir" -type l -printf "L %p - - - - %l\n"   | tee -a "$conf_file"; \
+        find "$subdir" -type f -printf "f %p %m %u %g - -\n" | tee -a "$conf_file"; \
+      done; \
+    done
+
+RUN bootc container lint --skip=nonempty-run-tmp

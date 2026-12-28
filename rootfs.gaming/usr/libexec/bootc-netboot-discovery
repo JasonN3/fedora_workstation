@@ -1,0 +1,206 @@
+#!/bin/bash
+
+fail() {
+    printf 'bootc-netboot-discovery: %s\n' "$1" >&2
+    exit 1
+}
+
+resolv_conf=${BOOTC_NETBOOT_RESOLV_CONF:-/etc/resolv.conf}
+if [ "$#" -eq 1 ] && [ "$1" = "--rbd-only" ]; then
+    rbd_only=1
+elif [ "$#" -eq 0 ]; then
+    rbd_only=0
+else
+    printf 'usage: bootc-netboot-discovery [--rbd-only]\n' >&2
+    exit 2
+fi
+
+[ -r "$resolv_conf" ] || fail "Could not read DNS resolver configuration"
+domain=
+fallback_domain=
+while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%%#*}
+    read -r directive value _ <<< "$line"
+    case "$directive" in
+        search)
+            domain=$value
+            break
+            ;;
+        domain)
+            [ -n "$fallback_domain" ] || fallback_domain=$value
+            ;;
+    esac
+done < "$resolv_conf"
+domain=${domain:-$fallback_domain}
+[ -n "$domain" ] || fail "DHCP did not provide a DNS search domain"
+domain=${domain%.}
+dns_label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+dns_name_re="^${dns_label}(\\.${dns_label})*$"
+[[ $domain =~ $dns_name_re ]] || fail "The DHCP DNS search domain is invalid"
+domain=${domain,,}
+
+declare -A values=()
+txt_answer=$(dig +short +time=2 +tries=1 TXT "_bootc-gaming.$domain") ||
+    fail "DNS query failed for TXT _bootc-gaming.$domain"
+while IFS= read -r record; do
+    [ -n "$record" ] || continue
+    [[ $record == \"*\" ]] || fail "DNS returned a malformed boot configuration TXT record"
+    record=${record#\"}
+    record=${record%\"}
+    [[ $record != *\"* ]] || fail "DNS returned a malformed boot configuration TXT record"
+    [[ $record == *=* ]] || fail "DNS returned a malformed boot configuration TXT record"
+    key=${record%%=*}
+    item=${record#*=}
+    case "$key" in
+        vault_auth_path|vault_auth_name|vault_rbd_secret_path|vault_rbd_secret_field|\
+            vault_publisher_secret_path|vault_access_key_field|vault_secret_key_field|\
+            rgw_bucket|rgw_prefix|rgw_public_path|rgw_region) ;;
+        *) continue ;;
+    esac
+    if [[ ${values[$key]+present} && ${values[$key]} != "$item" ]]; then
+        fail "DNS returned conflicting TXT values for $key"
+    fi
+    values[$key]=$item
+done <<< "$txt_answer"
+
+required_keys=(
+    vault_auth_path
+    vault_auth_name
+    vault_rbd_secret_path
+    vault_rbd_secret_field
+)
+if [ "$rbd_only" -eq 0 ]; then
+    required_keys+=(
+        vault_publisher_secret_path
+        vault_access_key_field
+        vault_secret_key_field
+        rgw_bucket
+        rgw_public_path
+        rgw_region
+    )
+fi
+for key in "${required_keys[@]}"; do
+    [[ ${values[$key]+present} ]] || fail "Boot configuration TXT record is missing: $key"
+done
+
+valid_token() {
+    [[ $1 =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+valid_path() {
+    [[ $1 =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+    case "/$1/" in
+        *//*|*/./*|*/../*) return 1 ;;
+    esac
+}
+
+for key in vault_auth_path vault_rbd_secret_path; do
+    valid_path "${values[$key]}" || fail "DNS returned an invalid $key"
+done
+for key in vault_auth_name vault_rbd_secret_field; do
+    valid_token "${values[$key]}" || fail "DNS returned an invalid $key"
+done
+
+resolve_endpoint() {
+    local service=$1
+    local answer priority weight port target extra
+    local best_priority=65536 best_weight=-1 best_target= best_port=
+    local priority_value weight_value port_value
+
+    answer=$(dig +short +time=2 +tries=1 SRV "_$service._tcp.$domain") ||
+        fail "DNS query failed for SRV _$service._tcp.$domain"
+    [ -n "$answer" ] || fail "DNS returned no SRV records for _$service._tcp.$domain"
+    while read -r priority weight port target extra; do
+        [ -n "$priority" ] || continue
+        [[ $priority =~ ^[0-9]+$ && $weight =~ ^[0-9]+$ && $port =~ ^[0-9]+$ ]] ||
+            fail "DNS returned an invalid SRV record for _$service._tcp.$domain"
+        [ -z "$extra" ] || fail "DNS returned an invalid SRV record for _$service._tcp.$domain"
+        priority_value=$((10#$priority))
+        weight_value=$((10#$weight))
+        port_value=$((10#$port))
+        target=${target%.}
+        target=${target,,}
+        [[ $target =~ $dns_name_re ]] ||
+            fail "DNS returned an invalid SRV target for _$service._tcp.$domain"
+        (( priority_value <= 65535 && weight_value <= 65535 &&
+            port_value >= 1 && port_value <= 65535 )) ||
+            fail "DNS returned an invalid SRV record for _$service._tcp.$domain"
+        if (( priority_value < best_priority ||
+            (priority_value == best_priority && weight_value > best_weight) )) ||
+            { (( priority_value == best_priority && weight_value == best_weight )) &&
+                [[ $target < $best_target || -z $best_target ]]; }; then
+            best_priority=$priority_value
+            best_weight=$weight_value
+            best_target=$target
+            best_port=$port_value
+        fi
+    done <<< "$answer"
+    [ -n "$best_target" ] || fail "DNS returned no usable SRV records for _$service._tcp.$domain"
+    printf 'https://%s:%s' "$best_target" "$best_port"
+}
+
+vault_addr=$(resolve_endpoint vault) || exit $?
+if [ "$rbd_only" -eq 1 ]; then
+    jq --null-input --compact-output \
+        --arg vault_addr "$vault_addr" \
+        --arg vault_auth_path "${values[vault_auth_path]}" \
+        --arg vault_auth_name "${values[vault_auth_name]}" \
+        --arg vault_rbd_secret_path "${values[vault_rbd_secret_path]}" \
+        --arg vault_rbd_secret_field "${values[vault_rbd_secret_field]}" \
+        '{
+            vault_addr: $vault_addr,
+            vault_auth_path: $vault_auth_path,
+            vault_auth_name: $vault_auth_name,
+            vault_rbd_secret_path: $vault_rbd_secret_path,
+            vault_rbd_secret_field: $vault_rbd_secret_field
+        }'
+    exit $?
+fi
+
+valid_path "${values[vault_publisher_secret_path]}" ||
+    fail "DNS returned an invalid vault_publisher_secret_path"
+for key in vault_access_key_field vault_secret_key_field rgw_bucket rgw_region; do
+    valid_token "${values[$key]}" || fail "DNS returned an invalid $key"
+done
+values[rgw_prefix]=${values[rgw_prefix]-}
+values[rgw_public_path]=${values[rgw_public_path]-}
+values[rgw_prefix]=${values[rgw_prefix]#/}
+values[rgw_prefix]=${values[rgw_prefix]%/}
+if [ -n "${values[rgw_prefix]}" ]; then
+    valid_path "${values[rgw_prefix]}" || fail "DNS returned an invalid rgw_prefix"
+fi
+rgw_public_path=${values[rgw_public_path]#/}
+rgw_public_path=${rgw_public_path%/}
+valid_path "$rgw_public_path" || fail "DNS returned an invalid rgw_public_path"
+rgw_endpoint=$(resolve_endpoint rgw) || exit $?
+rgw_public_base="$rgw_endpoint/$rgw_public_path"
+
+jq --null-input --compact-output \
+    --arg vault_addr "$vault_addr" \
+    --arg vault_auth_path "${values[vault_auth_path]}" \
+    --arg vault_auth_name "${values[vault_auth_name]}" \
+    --arg vault_rbd_secret_path "${values[vault_rbd_secret_path]}" \
+    --arg vault_rbd_secret_field "${values[vault_rbd_secret_field]}" \
+    --arg vault_publisher_secret_path "${values[vault_publisher_secret_path]}" \
+    --arg vault_access_key_field "${values[vault_access_key_field]}" \
+    --arg vault_secret_key_field "${values[vault_secret_key_field]}" \
+    --arg rgw_endpoint "$rgw_endpoint" \
+    --arg rgw_bucket "${values[rgw_bucket]}" \
+    --arg rgw_prefix "${values[rgw_prefix]}" \
+    --arg rgw_public_base "$rgw_public_base" \
+    --arg rgw_region "${values[rgw_region]}" \
+    '{
+        vault_addr: $vault_addr,
+        vault_auth_path: $vault_auth_path,
+        vault_auth_name: $vault_auth_name,
+        vault_rbd_secret_path: $vault_rbd_secret_path,
+        vault_rbd_secret_field: $vault_rbd_secret_field,
+        vault_publisher_secret_path: $vault_publisher_secret_path,
+        vault_access_key_field: $vault_access_key_field,
+        vault_secret_key_field: $vault_secret_key_field,
+        rgw_endpoint: $rgw_endpoint,
+        rgw_bucket: $rgw_bucket,
+        rgw_prefix: $rgw_prefix,
+        rgw_public_base: $rgw_public_base,
+        rgw_region: $rgw_region
+    }'
