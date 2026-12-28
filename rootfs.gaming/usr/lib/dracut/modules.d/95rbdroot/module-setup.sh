@@ -5,7 +5,7 @@ check() {
 }
 
 depends() {
-    echo network rootfs-block
+    echo network-manager rootfs-block
     return 0
 }
 

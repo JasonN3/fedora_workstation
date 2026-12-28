@@ -56,8 +56,8 @@ the initramfs sees the installed root UUID and skips the netboot RBD remap.
 When booted through iPXE, the root UUID is absent until the initramfs maps the
 image using `rd.rbd=`.
 
-The installed system uses systemd-networkd for wired DHCP and
-systemd-resolved for DNS. NetworkManager and Wi-Fi support are not installed.
+The installed system uses NetworkManager for wired DHCP and DNS. Wi-Fi is not
+configured.
 `run0` is the privilege elevation command. A `/usr/local/bin/sudo` symlink
 points to `run0` for command-name compatibility, while Fedora's protected
 `/usr/bin/sudo` package remains installed.
