@@ -1,5 +1,6 @@
 import importlib.util
 from importlib.machinery import SourceFileLoader
+import hashlib
 import json
 import os
 import shlex
@@ -18,10 +19,68 @@ DISCOVERY_SCRIPT = (
     Path(__file__).resolve().parents[1]
     / "rootfs.gaming/usr/libexec/bootc-netboot-discovery"
 )
+RBD_ROOT_LIB = (
+    Path(__file__).resolve().parents[1]
+    / "rootfs.gaming/usr/lib/dracut/modules.d/95rbdroot/rbd-root-lib.sh"
+)
 LOADER = SourceFileLoader("bootc_netboot_publish", str(SCRIPT))
 SPEC = importlib.util.spec_from_loader("bootc_netboot_publish", LOADER)
 PUBLISHER = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(PUBLISHER)
+
+
+class RbdRootTests(unittest.TestCase):
+    def test_root_argument_resolves_to_device_path(self):
+        cases = {
+            "UUID=abc-123": "by-uuid/abc-123",
+            "PARTUUID=def-456": "by-partuuid/def-456",
+            "LABEL=game root": "by-label/game root",
+            "PARTLABEL=system": "by-partlabel/system",
+            "/dev/rbd0": "/dev/rbd0",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for root_arg, expected in cases.items():
+                with self.subTest(root_arg=root_arg):
+                    result = subprocess.run(
+                        [
+                            "bash",
+                            "-c",
+                            'source "$1"; rbd_root_device_path "$2" "$3"',
+                            "test-rbd-root",
+                            str(RBD_ROOT_LIB),
+                            root_arg,
+                            temp_dir,
+                        ],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    if expected.startswith("/"):
+                        self.assertEqual(result.stdout.strip(), expected)
+                    else:
+                        self.assertEqual(
+                            result.stdout.strip(),
+                            f"{temp_dir}/{expected}",
+                        )
+
+    def test_root_argument_rejects_malformed_identifiers(self):
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; rbd_root_device_path "$2" "$3"',
+                "test-rbd-root",
+                str(RBD_ROOT_LIB),
+                "UUID=../rbd0",
+                "/dev/disk",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -246,41 +305,96 @@ class DiscoveryTests(unittest.TestCase):
 
 
 class PublisherTests(unittest.TestCase):
-    def test_bls_bootlink_resolves_to_deployment_identity(self):
+    def test_composefs_bls_entry_matches_selected_deployment(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            sysroot = Path(temp_dir)
-            deploy_root = sysroot / "ostree/deploy/fedora/deploy"
-            deploy_root.mkdir(parents=True)
-            deployment_dir = deploy_root / ("b" * 64 + ".7")
-            deployment_dir.mkdir()
-
-            bootlink_dir = sysroot / "ostree/boot.1/fedora" / ("a" * 64)
-            bootlink_dir.mkdir(parents=True)
-            bootlink = bootlink_dir / "2"
-            bootlink.symlink_to(
-                Path("../../../deploy/fedora/deploy") / deployment_dir.name
+            boot_dir = Path(temp_dir)
+            (boot_dir / "vmlinuz").write_bytes(b"kernel")
+            (boot_dir / "initramfs.img").write_bytes(b"initramfs")
+            boot_digest = hashlib.sha256(b"kernelinitramfs").hexdigest()
+            bls_dir = boot_dir / "loader/entries"
+            bls_dir.mkdir(parents=True)
+            entry_path = bls_dir / "selected.conf"
+            entry_path.write_text(
+                "linux /vmlinuz\n"
+                "initrd /initramfs.img\n"
+                "options root=UUID=abc composefs.digest=v1-sha512-12:"
+                f"{'a' * 128} ro\n",
+                encoding="utf-8",
             )
-            entry = {
-                "options": (
-                    "root=UUID=abc ostree=/ostree/boot.1/fedora/"
-                    f"{'a' * 64}/2 ro"
-                )
+            deployment = {
+                "boot_digest": boot_digest,
+                "verity": "a" * 128,
             }
 
-            self.assertTrue(
-                PUBLISHER.matches_deployment(
-                    entry,
-                    {"stateroot": "fedora", "checksum": "b" * 64, "serial": "7"},
-                    sysroot,
-                )
+            selected_path, entry = PUBLISHER.load_selected_entry(
+                bls_dir, deployment, boot_dir
             )
-            self.assertFalse(
-                PUBLISHER.matches_deployment(
-                    entry,
-                    {"stateroot": "fedora", "checksum": "a" * 64, "serial": "2"},
-                    sysroot,
+
+            self.assertEqual(selected_path, entry_path)
+            self.assertTrue(PUBLISHER.matches_deployment(entry, deployment, boot_dir))
+
+    def test_composefs_bls_selection_disambiguates_shared_boot_artifacts(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            boot_dir = Path(temp_dir)
+            (boot_dir / "vmlinuz").write_bytes(b"kernel")
+            (boot_dir / "initramfs.img").write_bytes(b"initramfs")
+            boot_digest = hashlib.sha256(b"kernelinitramfs").hexdigest()
+            bls_dir = boot_dir / "loader/entries"
+            bls_dir.mkdir(parents=True)
+            for name, verity in (("current", "a" * 128), ("staged", "b" * 128)):
+                (bls_dir / f"{name}.conf").write_text(
+                    "linux /vmlinuz\n"
+                    "initrd /initramfs.img\n"
+                    f"options root=UUID=abc composefs={verity} ro\n",
+                    encoding="utf-8",
                 )
+
+            selected_path, _ = PUBLISHER.load_selected_entry(
+                bls_dir,
+                {"boot_digest": boot_digest, "verity": "b" * 128},
+                boot_dir,
             )
+
+        self.assertEqual(selected_path.name, "staged.conf")
+
+    def test_choose_boot_entry_prefers_stage_unless_rollback_is_queued(self):
+        status = {
+            "status": {
+                "booted": {
+                    "composefs": {
+                        "bootType": "Bls",
+                        "bootDigest": "a" * 64,
+                        "verity": "1" * 128,
+                    }
+                },
+                "staged": {
+                    "composefs": {
+                        "bootType": "Bls",
+                        "bootDigest": "b" * 64,
+                        "verity": "2" * 128,
+                    },
+                    "downloadOnly": False,
+                },
+                "rollback": {
+                    "composefs": {
+                        "bootType": "Bls",
+                        "bootDigest": "c" * 64,
+                        "verity": "3" * 128,
+                    }
+                },
+                "rollbackQueued": False,
+            }
+        }
+
+        self.assertEqual(
+            PUBLISHER.choose_boot_entry(status),
+            {"boot_digest": "b" * 64, "verity": "2" * 128},
+        )
+        status["status"]["rollbackQueued"] = True
+        self.assertEqual(
+            PUBLISHER.choose_boot_entry(status),
+            {"boot_digest": "c" * 64, "verity": "3" * 128},
+        )
 
     def test_parse_bls_entry_appends_repeated_options(self):
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -1,5 +1,6 @@
-# Map the blank RBD inside a privileged container running this image:
-# bootc install to-disk --filesystem ext4 /dev/rbd/poolname/image-name
+# Install the gaming image to a blank RBD-backed disk with bootc install to-disk.
+# For VM testing, attach that RBD as a disk and boot its systemd-boot ESP directly;
+# the initramfs skips remapping when the root device is already present.
 # Publish the initial BLS entry with /usr/libexec/bootc-netboot-publish --initial before PXE boot.
 FROM workstation
 
@@ -23,7 +24,11 @@ RUN dnf install -y \
       dracut-network \
       bind-utils \
       jq \
+      polkit \
       python3-boto3 \
+      systemd \
+      systemd-networkd \
+      systemd-resolved \
       xorg-x11-drv-nvidia-cuda \
       xorg-x11-drv-nvidia-libs.i686 \
       lutris \
@@ -34,6 +39,14 @@ RUN dnf install -y \
       mangohud \
       vulkan-loader.i686 \
       mesa-vulkan-drivers.i686 && \
+    if rpm -q NetworkManager >/dev/null 2>&1; then dnf remove -y NetworkManager; fi && \
+    if rpm -q bootupd >/dev/null 2>&1; then dnf remove -y bootupd; fi && \
+    if rpm -q sudo >/dev/null 2>&1; then dnf remove -y sudo; fi && \
+    rm -f /usr/lib/ostree/prepare-root.conf /etc/ostree/prepare-root.conf && \
+    rm -rf /usr/lib/bootupd/updates && \
+    systemctl --root=/ enable systemd-networkd.service systemd-resolved.service && \
+    ln -snf ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf && \
+    ln -s /usr/bin/run0 /usr/bin/sudo && \
     kernel_version="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' | \
       while IFS= read -r version; do \
         [ -d "/usr/src/kernels/${version}" ] && printf '%s\n' "$version"; \

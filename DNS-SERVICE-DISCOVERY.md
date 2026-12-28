@@ -45,3 +45,18 @@ image configuration are local paths.
 
 The iPXE example script is unchanged; its example bootstrap URL is separate from
 the runtime Vault/RGW discovery performed by the image.
+
+## Disk installation and boot
+
+The gaming image selects bootc's Composefs backend and uses the systemd-boot
+loader on UEFI systems. Install it to a blank RBD-backed disk with
+`bootc install to-disk --filesystem ext4 /dev/rbd/<pool>/<image>`. For VM
+testing, attach that same RBD image as a virtual disk and boot from its ESP;
+the initramfs sees the installed root UUID and skips the netboot RBD remap.
+When booted through iPXE, the root UUID is absent until the initramfs maps the
+image using `rd.rbd=`.
+
+The installed system uses systemd-networkd for wired DHCP and
+systemd-resolved for DNS. NetworkManager and Wi-Fi support are not installed.
+`run0` is the privilege elevation command, and `/usr/bin/sudo` is a compatibility
+symlink to it.

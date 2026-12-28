@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -111,47 +112,20 @@ def vault_secret(config, cert_path, key_path):
         os.unlink(header_path)
 
 
-def deployment_identity(deployment):
+def composefs_boot_identity(deployment):
     try:
-        return {
-            "stateroot": deployment["stateroot"],
-            "checksum": deployment["checksum"],
-            "serial": str(deployment["deploySerial"]),
-        }
+        composefs = deployment["composefs"]
+        if composefs["bootType"] != "Bls":
+            raise RuntimeError("The selected deployment does not use a BLS kernel/initramfs entry")
+        boot_digest = composefs["bootDigest"]
+        verity = composefs["verity"]
     except (KeyError, TypeError) as error:
-        raise RuntimeError("Could not identify a bootc deployment") from error
-
-
-def resolve_ostree_bootlink(bootlink, sysroot=Path("/")):
-    path = Path(bootlink)
-    parts = path.parts
-    if (
-        len(parts) != 6
-        or parts[0] != "/"
-        or parts[1] != "ostree"
-        or not parts[2].startswith("boot.")
-        or not parts[2][5:].isdigit()
-        or not parts[5].isdigit()
-    ):
-        return None
-
-    try:
-        root = sysroot.resolve(strict=True)
-        deploy_root = (root / "ostree/deploy").resolve(strict=True)
-        resolved = (root / Path(*parts[1:])).resolve(strict=True)
-        relative = resolved.relative_to(deploy_root)
-    except (OSError, ValueError):
-        return None
-    if len(relative.parts) != 3 or relative.parts[1] != "deploy":
-        return None
-    checksum, separator, serial = relative.parts[2].rpartition(".")
-    if not separator or not serial.isdigit():
-        return None
-    return {
-        "stateroot": relative.parts[0],
-        "checksum": checksum,
-        "serial": serial,
-    }
+        raise RuntimeError("Could not identify the selected Composefs boot entry") from error
+    if not isinstance(boot_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", boot_digest):
+        raise RuntimeError("Composefs status does not contain a valid kernel/initramfs digest")
+    if not isinstance(verity, str) or not verity:
+        raise RuntimeError("Composefs status does not contain a verity digest")
+    return {"boot_digest": boot_digest, "verity": verity}
 
 
 def choose_boot_entry(status_doc):
@@ -162,7 +136,9 @@ def choose_boot_entry(status_doc):
         else:
             staged = status.get("staged")
             selected = staged if staged and not staged.get("downloadOnly", False) else status.get("booted")
-        return deployment_identity(selected["ostree"])
+        if selected is None:
+            raise KeyError("selected deployment")
+        return composefs_boot_identity(selected)
     except (AttributeError, KeyError, TypeError) as error:
         raise RuntimeError("Could not determine the bootc deployment selected for next boot") from error
 
@@ -186,24 +162,45 @@ def parse_bls_entry(path):
     return entry
 
 
-def matches_deployment(entry, deployment, sysroot=Path("/")):
+def boot_artifact_digest(entry, boot_dir):
+    linux_value = entry.get("linux")
+    initrd_values = entry.get("initrd", [])
+    if not linux_value or not initrd_values:
+        return None
+
+    kernel_value = shlex.split(linux_value)
+    if len(kernel_value) != 1:
+        return None
+
+    digest = hashlib.sha256()
+    artifacts = [resolve_boot_file(boot_dir, kernel_value[0])]
+    artifacts.extend(resolve_boot_file(boot_dir, item) for item in initrd_values)
+    for path in artifacts:
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    return digest.hexdigest()
+
+
+def matches_deployment(entry, deployment, boot_dir=Path("/boot")):
     options = entry.get("options")
-    if not options:
+    if not options or boot_artifact_digest(entry, boot_dir) != deployment["boot_digest"]:
         return False
     for option in shlex.split(options):
-        if not option.startswith("ostree="):
+        key, separator, value = option.partition("=")
+        if not separator or key not in {"composefs", "composefs.digest"}:
             continue
-        resolved = resolve_ostree_bootlink(option.split("=", 1)[1], sysroot)
-        if resolved == deployment:
+        value = value.removeprefix("?")
+        if value.rsplit(":", 1)[-1] == deployment["verity"]:
             return True
     return False
 
 
-def load_selected_entry(bls_dir, deployment, sysroot=Path("/")):
+def load_selected_entry(bls_dir, deployment, boot_dir=Path("/boot")):
     matches = []
     for path in sorted(bls_dir.glob("*.conf")):
         entry = parse_bls_entry(path)
-        if matches_deployment(entry, deployment, sysroot):
+        if matches_deployment(entry, deployment, boot_dir):
             matches.append((path, entry))
     if len(matches) != 1:
         raise RuntimeError(f"Expected one BLS entry for the selected deployment, found {len(matches)}")
@@ -419,7 +416,7 @@ def main():
         _, entry = load_initial_entry(bls_dir, args.entry_id)
         entry_digest = None
     else:
-        _, entry = load_selected_entry(bls_dir, deployment)
+        _, entry = load_selected_entry(bls_dir, deployment, args.boot_dir)
         entry_digest = bls_entry_digest(entry)
         if publication_matches(config, deployment, entry_digest):
             logging.info("Selected deployment and BLS entry are already published; skipping")

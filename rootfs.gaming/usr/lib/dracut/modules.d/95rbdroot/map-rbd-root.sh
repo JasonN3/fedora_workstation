@@ -5,6 +5,7 @@
 . /etc/rbd-root.conf
 
 target=$(getarg rd.rbd=)
+root_device=$(getarg root=)
 restore_xtrace=0
 case $- in
     *x*) restore_xtrace=1; set +x ;;
@@ -13,15 +14,23 @@ if [ -z "$target" ]; then
     if [ "$restore_xtrace" -eq 1 ]; then
         set -x
     fi
-    unset target restore_xtrace
+    unset target root_device restore_xtrace
     return 0
 fi
 rbd_root_parse "$target" || die "Invalid RBD target: $target"
+if rbd_root_device_available "$root_device"; then
+    info "Root device $root_device is already available; skipping RBD mapping"
+    if [ "$restore_xtrace" -eq 1 ]; then
+        set -x
+    fi
+    unset target root_device restore_xtrace
+    return 0
+fi
 if [ -e /run/rbd-root-mapped ]; then
     if [ "$restore_xtrace" -eq 1 ]; then
         set -x
     fi
-    unset target restore_xtrace
+    unset target root_device restore_xtrace
     return 0
 fi
 
