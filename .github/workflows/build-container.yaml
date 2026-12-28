@@ -119,6 +119,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           oci: true
+          buildah-image: quay.io/buildah/stable
           extra-args: |
             --compression-format
             zstd
